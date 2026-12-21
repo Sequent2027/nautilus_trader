@@ -27,6 +27,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use anyhow::Context;
 use jiff::{SignedDuration, civil::Date, tz::TimeZone};
 use nautilus_common::{
     clock::{Clock, VirtualClock},
@@ -43,17 +44,17 @@ use nautilus_model::{
     },
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BarIntervalType,
-        ContinuousFutureAdjustmentType, PriceType,
+        ContinuousFutureAdjustmentType, OrderSide, PriceType,
     },
     identifiers::InstrumentId,
-    instruments::{FixedTickScheme, TickSchemeRule},
+    instruments::FixedTickScheme,
     types::{
         Price, Quantity,
         fixed::{
             FIXED_PRECISION, FIXED_SCALAR, check_float_precision, mantissa_exponent_to_fixed_i128,
             raw_scales_match,
         },
-        price::PriceRaw,
+        price::{PRICE_RAW_MAX, PRICE_RAW_MIN, PriceRaw},
         quantity::QuantityRaw,
     },
 };
@@ -2410,10 +2411,28 @@ pub trait VegaProvider {
     fn vega_for_leg(&self, instrument_id: InstrumentId) -> Option<f64>;
 }
 
-/// Rounder for spread bid/ask (e.g. tick scheme). When absent, raw prices are used with instrument precision.
+/// Rounder for spread bid and ask prices.
+///
+/// Without a rounder, the aggregator rounds outward at the spread price precision.
 pub trait SpreadPriceRounder {
-    /// Rounds raw bid/ask to valid prices (handles negative prices with mirroring when using tick scheme).
-    fn round_prices(&self, raw_bid: f64, raw_ask: f64, precision: u8) -> (Price, Price);
+    /// Rounds the bid down and the ask up to valid prices, including negative prices.
+    ///
+    /// The input integers use the common fixed-point scale of `10^FIXED_PRECISION`, where
+    /// [`FIXED_PRECISION`] depends on the precision feature. Inputs may exceed the model
+    /// price range or the range of `PriceRaw`.
+    /// Both returned prices must have the requested precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either price cannot be rounded to a valid price.
+    /// An error suppresses the entire spread quote. The error text is the log deduplication
+    /// key, so it should describe the reason without embedding per-quote values.
+    fn round_prices(
+        &self,
+        raw_bid: i128,
+        raw_ask: i128,
+        precision: u8,
+    ) -> anyhow::Result<(Price, Price)>;
 }
 
 /// Vega provider that returns leg vegas from a map (e.g. populated from greeks cache).
@@ -2442,51 +2461,74 @@ impl VegaProvider for MapVegaProvider {
     }
 }
 
-/// Rounder that uses a fixed tick size; mirrors negative prices for tick alignment.
+/// Rounder that uses a fixed tick size, including for negative prices.
+///
+/// Rejects a requested output precision different from its construction precision.
 #[derive(Debug)]
 pub struct FixedTickSchemeRounder {
     scheme: FixedTickScheme,
 }
 
 impl FixedTickSchemeRounder {
-    /// Creates a rounder with the given tick size.
+    /// Creates a rounder for the tick size and spread price precision.
     ///
     /// # Errors
     ///
-    /// Returns an error if `tick` is not a valid positive price increment.
-    pub fn new(tick: Price) -> anyhow::Result<Self> {
+    /// Returns an error if the tick is invalid or cannot be represented at the output precision.
+    pub fn new(tick: Price, precision: u8) -> anyhow::Result<Self> {
         Ok(Self {
-            scheme: FixedTickScheme::new(tick)?,
+            scheme: FixedTickScheme::new_with_precision(tick, precision)?,
         })
-    }
-
-    fn round_one(&self, raw: f64, precision: u8, use_bid_rounding: bool) -> Price {
-        if raw >= 0.0 {
-            let p = if use_bid_rounding {
-                self.scheme.next_bid_price(raw, 0, precision)
-            } else {
-                self.scheme.next_ask_price(raw, 0, precision)
-            };
-            p.unwrap_or_else(|| Price::new(raw, precision))
-        } else {
-            let p = if use_bid_rounding {
-                self.scheme.next_ask_price(-raw, 0, precision)
-            } else {
-                self.scheme.next_bid_price(-raw, 0, precision)
-            };
-
-            p.map_or_else(|| Price::new(raw, precision), |q| -q)
-        }
     }
 }
 
 impl SpreadPriceRounder for FixedTickSchemeRounder {
-    fn round_prices(&self, raw_bid: f64, raw_ask: f64, precision: u8) -> (Price, Price) {
-        (
-            self.round_one(raw_bid, precision, true),
-            self.round_one(raw_ask, precision, false),
-        )
+    fn round_prices(
+        &self,
+        raw_bid: i128,
+        raw_ask: i128,
+        precision: u8,
+    ) -> anyhow::Result<(Price, Price)> {
+        anyhow::ensure!(
+            self.scheme.precision() == precision,
+            "fixed tick rounder precision differs from spread price precision"
+        );
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let step = i128::from(self.scheme.tick().raw());
+        Ok((
+            round_raw_spread_price(raw_bid, step, precision, OrderSide::Buy)?,
+            round_raw_spread_price(raw_ask, step, precision, OrderSide::Sell)?,
+        ))
     }
+}
+
+fn round_raw_spread_price(
+    raw: i128,
+    step: i128,
+    precision: u8,
+    side: OrderSide,
+) -> anyhow::Result<Price> {
+    // Native 64-bit division avoids wide-integer division when both operands fit.
+    let remainder = if let (Ok(raw), Ok(step)) = (i64::try_from(raw), i64::try_from(step)) {
+        i128::from(raw.rem_euclid(step))
+    } else {
+        raw.rem_euclid(step)
+    };
+    let rounded = match side {
+        OrderSide::Buy => raw.checked_sub(remainder),
+        OrderSide::Sell if remainder != 0 => raw.checked_add(step - remainder),
+        OrderSide::Sell => Some(raw),
+    }
+    .context("spread price rounding overflow")?;
+    #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+    let (min, max) = (i128::from(PRICE_RAW_MIN), i128::from(PRICE_RAW_MAX));
+    anyhow::ensure!(
+        (min..=max).contains(&rounded),
+        "spread price exceeds price range"
+    );
+    #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+    let raw = PriceRaw::try_from(rounded).context("spread price exceeds price range")?;
+    Ok(Price::from_raw_checked(raw, precision)?)
 }
 
 /// Spread quote aggregator: builds synthetic quotes from leg quotes.
@@ -2501,20 +2543,19 @@ pub struct SpreadQuoteAggregator {
     is_futures_spread: bool,
     price_precision: u8,
     size_precision: u8,
+    price_step: Option<i128>,
+    size_step: Option<QuantityRaw>,
     last_quotes: AHashMap<InstrumentId, QuoteTick>,
     mid_prices: Vec<f64>,
-    bid_prices: Vec<f64>,
-    ask_prices: Vec<f64>,
     vegas: Vec<f64>,
     bid_ask_spreads: Vec<f64>,
-    bid_sizes: Vec<f64>,
-    ask_sizes: Vec<f64>,
     handler: Box<dyn FnMut(QuoteTick)>,
     clock: Rc<RefCell<dyn Clock>>,
     historical_mode: bool,
     update_interval_seconds: Option<u64>,
     quote_build_delay: u64,
     has_update: bool,
+    quote_build_error: Option<String>,
     timer_name: String,
     vega_pricing_timeout_timer_name: String,
     historical_event_at_ts_init: Option<TimeEvent>,
@@ -2578,20 +2619,23 @@ impl SpreadQuoteAggregator {
             is_futures_spread,
             price_precision,
             size_precision,
+            price_step: FIXED_PRECISION
+                .checked_sub(price_precision)
+                .map(|digits| 10_i128.pow(u32::from(digits))),
+            size_step: FIXED_PRECISION
+                .checked_sub(size_precision)
+                .map(|digits| QuantityRaw::pow(10, u32::from(digits))),
             last_quotes: AHashMap::new(),
             mid_prices: vec![0.0; n_legs],
-            bid_prices: vec![0.0; n_legs],
-            ask_prices: vec![0.0; n_legs],
             vegas: vec![0.0; n_legs],
             bid_ask_spreads: vec![0.0; n_legs],
-            bid_sizes: vec![0.0; n_legs],
-            ask_sizes: vec![0.0; n_legs],
             handler,
             clock,
             historical_mode,
             update_interval_seconds,
             quote_build_delay,
             has_update: false,
+            quote_build_error: None,
             timer_name,
             vega_pricing_timeout_timer_name,
             historical_event_at_ts_init: None,
@@ -2806,20 +2850,35 @@ impl SpreadQuoteAggregator {
 
         self.has_update = false;
 
-        if let Err(e) = check_float_precision(self.price_precision.max(self.size_precision)) {
-            log::warn!(
-                "Cannot build spread quote for {}: {e}",
-                self.spread_instrument_id
-            );
-            return;
+        match self.build_quote(ts_event) {
+            Ok(quote) => {
+                if self.quote_build_error.take().is_some() {
+                    log::info!(
+                        "Recovered spread quote construction for {}",
+                        self.spread_instrument_id
+                    );
+                }
+                (self.handler)(quote);
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                if self.quote_build_error.as_ref() != Some(&reason) {
+                    log::error!(
+                        "Cannot build spread quote for {}: {reason}",
+                        self.spread_instrument_id
+                    );
+                    self.quote_build_error = Some(reason);
+                }
+            }
         }
+    }
 
+    fn build_quote(&mut self, ts_event: UnixNanos) -> anyhow::Result<QuoteTick> {
+        check_float_precision(self.price_precision.max(self.size_precision))?;
         let use_vega_pricing =
             !(self.disable_vega_pricing || self.vega_pricing_temporarily_disabled);
 
-        if !self.update_leg_prices_and_sizes() {
-            return;
-        }
+        let sizes = self.update_leg_prices_and_sizes()?;
 
         if !self.is_futures_spread
             && use_vega_pricing
@@ -2832,26 +2891,25 @@ impl SpreadQuoteAggregator {
             }
         }
 
-        let (raw_bid, raw_ask) = if self.is_futures_spread {
-            self.create_futures_spread_prices()
+        let prices = if self.is_futures_spread {
+            self.create_net_spread_prices()
         } else {
             self.create_option_spread_prices()
         };
 
-        let spread_quote = self.create_quote_tick_from_raw_prices(raw_bid, raw_ask, ts_event);
-        (self.handler)(spread_quote);
+        let (bid, ask) = prices?;
+        self.create_quote_tick(bid, ask, sizes, ts_event)
     }
 
-    fn update_leg_prices_and_sizes(&mut self) -> bool {
-        for (idx, &leg_id) in self.leg_ids.iter().enumerate() {
-            let Some(tick) = self.last_quotes.get(&leg_id) else {
-                log::error!(
-                    "SpreadQuoteAggregator[{}]: Missing quote for leg {}",
-                    self.spread_instrument_id,
-                    leg_id
-                );
-                return false;
-            };
+    fn update_leg_prices_and_sizes(&mut self) -> anyhow::Result<(QuantityRaw, QuantityRaw)> {
+        let mut bid_size = QuantityRaw::MAX;
+        let mut ask_size = QuantityRaw::MAX;
+
+        for (idx, (&leg_id, &ratio)) in self.leg_ids.iter().zip(&self.ratios).enumerate() {
+            let tick = self
+                .last_quotes
+                .get(&leg_id)
+                .with_context(|| format!("missing quote for leg {leg_id}"))?;
 
             let precision = tick
                 .ask_price
@@ -2860,33 +2918,39 @@ impl SpreadQuoteAggregator {
                 .max(tick.ask_size.precision)
                 .max(tick.bid_size.precision);
 
-            if let Err(e) = check_float_precision(precision) {
-                log::warn!(
-                    "Cannot build spread quote for {} from {leg_id}: {e}",
-                    self.spread_instrument_id,
-                );
-                return false;
-            }
+            check_float_precision(precision)
+                .with_context(|| format!("invalid precision for leg {leg_id}"))?;
 
-            let ask_price = tick.ask_price.as_f64();
-            let bid_price = tick.bid_price.as_f64();
-            self.bid_prices[idx] = bid_price;
-            self.ask_prices[idx] = ask_price;
-            self.bid_sizes[idx] = tick.bid_size.as_f64();
-            self.ask_sizes[idx] = tick.ask_size.as_f64();
+            let (leg_bid_size, leg_ask_size) = if ratio > 0 {
+                (tick.bid_size, tick.ask_size)
+            } else {
+                (tick.ask_size, tick.bid_size)
+            };
+            #[allow(clippy::useless_conversion, reason = "QuantityRaw can be u64 or u128")]
+            let ratio = QuantityRaw::from(ratio.unsigned_abs());
+            // Skip division for unit ratios, which leave the raw sizes unchanged.
+            let (leg_bid_size, leg_ask_size) = if ratio == 1 {
+                (leg_bid_size.raw(), leg_ask_size.raw())
+            } else {
+                (leg_bid_size.raw() / ratio, leg_ask_size.raw() / ratio)
+            };
+            bid_size = bid_size.min(leg_bid_size);
+            ask_size = ask_size.min(leg_ask_size);
 
             if !self.is_futures_spread {
+                let ask_price = tick.ask_price.as_f64();
+                let bid_price = tick.bid_price.as_f64();
                 self.mid_prices[idx] = f64::midpoint(ask_price, bid_price);
                 self.bid_ask_spreads[idx] = ask_price - bid_price;
             }
         }
 
-        true
+        Ok((bid_size, ask_size))
     }
 
-    fn create_option_spread_prices(&mut self) -> (f64, f64) {
+    fn create_option_spread_prices(&mut self) -> anyhow::Result<(i128, i128)> {
         if self.disable_vega_pricing || self.vega_pricing_temporarily_disabled {
-            return self.create_futures_spread_prices();
+            return self.create_net_spread_prices();
         }
 
         let (vega_multiplier_sum, vega_multiplier_count) = (0..self.leg_ids.len())
@@ -2903,13 +2967,7 @@ impl SpreadQuoteAggregator {
             });
 
         if vega_multiplier_count == 0 {
-            log::warn!(
-                "No vega information available for the components of {}; will generate spread quote using component quotes only, vega pricing is disabled for {} seconds, subscribe to some underlying price information for more precise quotes",
-                self.spread_instrument_id,
-                self.vega_pricing_timeout_seconds
-            );
-            self.start_vega_pricing_timeout();
-            return self.create_futures_spread_prices();
+            return self.fallback_vega_pricing();
         }
         let vega_multiplier = vega_multiplier_sum / vega_multiplier_count as f64;
         let spread_vega = self
@@ -2928,7 +2986,26 @@ impl SpreadQuoteAggregator {
             .sum();
         let raw_bid = spread_mid_price - bid_ask_spread * 0.5;
         let raw_ask = spread_mid_price + bid_ask_spread * 0.5;
-        (raw_bid, raw_ask)
+        if !raw_bid.is_finite() || !raw_ask.is_finite() {
+            return self.fallback_vega_pricing();
+        }
+
+        Ok((
+            vega_price_to_raw(raw_bid, self.price_precision, OrderSide::Buy)
+                .context("vega bid exceeds raw range")?,
+            vega_price_to_raw(raw_ask, self.price_precision, OrderSide::Sell)
+                .context("vega ask exceeds raw range")?,
+        ))
+    }
+
+    fn fallback_vega_pricing(&mut self) -> anyhow::Result<(i128, i128)> {
+        log::warn!(
+            "No usable vega information available for the components of {}; will generate spread quote using component quotes only, vega pricing is disabled for {} seconds, subscribe to some underlying price information for more precise quotes",
+            self.spread_instrument_id,
+            self.vega_pricing_timeout_seconds
+        );
+        self.start_vega_pricing_timeout();
+        self.create_net_spread_prices()
     }
 
     fn clear_vega_pricing_timeout(&mut self) {
@@ -2970,58 +3047,62 @@ impl SpreadQuoteAggregator {
             .expect("Failed to set spread quote vega pricing timeout");
     }
 
-    fn create_futures_spread_prices(&self) -> (f64, f64) {
-        let mut raw_ask = 0.0_f64;
-        let mut raw_bid = 0.0_f64;
+    fn create_net_spread_prices(&self) -> anyhow::Result<(i128, i128)> {
+        let mut bid = NetPriceSum::default();
+        let mut ask = NetPriceSum::default();
 
-        for i in 0..self.leg_ids.len() {
-            let r = self.ratios[i] as f64;
-            if self.ratios[i] >= 0 {
-                raw_ask += r * self.ask_prices[i];
-                raw_bid += r * self.bid_prices[i];
+        for (leg_id, &ratio) in self.leg_ids.iter().zip(&self.ratios) {
+            let quote = &self.last_quotes[leg_id];
+            let (leg_bid, leg_ask) = if ratio > 0 {
+                (quote.bid_price, quote.ask_price)
             } else {
-                raw_ask += r * self.bid_prices[i];
-                raw_bid += r * self.ask_prices[i];
-            }
+                (quote.ask_price, quote.bid_price)
+            };
+            bid.add(leg_bid.raw(), ratio)
+                .context("net bid exceeds accumulator range")?;
+            ask.add(leg_ask.raw(), ratio)
+                .context("net ask exceeds accumulator range")?;
         }
-        (raw_bid, raw_ask)
+        Ok((
+            bid.raw().context("net bid exceeds raw range")?,
+            ask.raw().context("net ask exceeds raw range")?,
+        ))
     }
 
-    fn create_quote_tick_from_raw_prices(
+    fn create_quote_tick(
         &self,
-        raw_bid_price: f64,
-        raw_ask_price: f64,
+        bid: i128,
+        ask: i128,
+        sizes: (QuantityRaw, QuantityRaw),
         ts_event: UnixNanos,
-    ) -> QuoteTick {
+    ) -> anyhow::Result<QuoteTick> {
         let (bid_price, ask_price) = if let Some(ref rounder) = self.price_rounder {
-            rounder.round_prices(raw_bid_price, raw_ask_price, self.price_precision)
+            let (bid, ask) = rounder.round_prices(bid, ask, self.price_precision)?;
+            anyhow::ensure!(
+                bid.precision == self.price_precision && ask.precision == self.price_precision,
+                "spread rounder returned incorrect price precision"
+            );
+            (bid, ask)
         } else {
+            let step = self
+                .price_step
+                .context("unsupported spread price precision")?;
             (
-                Price::new(raw_bid_price, self.price_precision),
-                Price::new(raw_ask_price, self.price_precision),
+                round_raw_spread_price(bid, step, self.price_precision, OrderSide::Buy)?,
+                round_raw_spread_price(ask, step, self.price_precision, OrderSide::Sell)?,
             )
         };
-        let mut min_bid_size = f64::INFINITY;
-        let mut min_ask_size = f64::INFINITY;
-        for i in 0..self.leg_ids.len() {
-            let abs_ratio = self.ratios[i].unsigned_abs() as f64;
-            let (bid_size, ask_size) = if self.ratios[i] >= 0 {
-                (self.bid_sizes[i], self.ask_sizes[i])
-            } else {
-                (self.ask_sizes[i], self.bid_sizes[i])
-            };
-            let bid_size = bid_size / abs_ratio;
-            if bid_size < min_bid_size {
-                min_bid_size = bid_size;
-            }
-            let ask_size = ask_size / abs_ratio;
-            if ask_size < min_ask_size {
-                min_ask_size = ask_size;
-            }
-        }
-        let bid_size = Quantity::new(min_bid_size, self.size_precision);
-        let ask_size = Quantity::new(min_ask_size, self.size_precision);
-        QuoteTick::new(
+
+        let scale = self
+            .size_step
+            .context("unsupported spread size precision")?;
+        let (bid_size, ask_size) = sizes;
+        let bid_size =
+            Quantity::from_raw_checked(bid_size - bid_size % scale, self.size_precision)?;
+        let ask_size =
+            Quantity::from_raw_checked(ask_size - ask_size % scale, self.size_precision)?;
+
+        QuoteTick::new_checked(
             self.spread_instrument_id,
             bid_price,
             ask_price,
@@ -3031,6 +3112,102 @@ impl SpreadQuoteAggregator {
             ts_event,
         )
     }
+}
+
+// Accumulate raw products directly, splitting only when an intermediate product or sum
+// exceeds i128. Whole and fractional contributions can still cancel before reconstruction.
+#[derive(Default)]
+struct NetPriceSum {
+    whole: i128,
+    raw: i128,
+}
+
+impl NetPriceSum {
+    const SCALE: i128 = 10_i128.pow(FIXED_PRECISION as u32);
+
+    fn add(&mut self, raw: PriceRaw, ratio: i64) -> Option<()> {
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let raw = i128::from(raw);
+        let ratio = i128::from(ratio);
+
+        if let Some(sum) = raw
+            .checked_mul(ratio)
+            .and_then(|value| self.raw.checked_add(value))
+        {
+            self.raw = sum;
+            return Some(());
+        }
+
+        self.whole = self.whole.checked_add(self.raw / Self::SCALE)?;
+        self.raw %= Self::SCALE;
+
+        let whole = (raw / Self::SCALE).checked_mul(ratio)?;
+        let fraction = (raw % Self::SCALE).checked_mul(ratio)?;
+        self.whole = self.whole.checked_add(whole)?;
+        self.raw = self.raw.checked_add(fraction)?;
+        Some(())
+    }
+
+    fn raw(&self) -> Option<i128> {
+        if self.whole == 0 {
+            return Some(self.raw);
+        }
+
+        let mut whole = self.whole.checked_add(self.raw / Self::SCALE)?;
+        let mut remainder = self.raw % Self::SCALE;
+        if whole > 0 && remainder < 0 {
+            whole -= 1;
+            remainder += Self::SCALE;
+        } else if whole < 0 && remainder > 0 {
+            whole += 1;
+            remainder -= Self::SCALE;
+        }
+        whole.checked_mul(Self::SCALE)?.checked_add(remainder)
+    }
+}
+
+fn vega_price_to_raw(value: f64, precision: u8, side: OrderSide) -> Option<i128> {
+    let digits = FIXED_PRECISION.checked_sub(precision)?;
+    let scale = 10_f64.powi(i32::from(precision));
+    let units = (value * scale).round();
+
+    // Match tick-scheme boundary equality before preserving the exact binary value.
+    #[allow(
+        clippy::float_cmp,
+        reason = "exact equality distinguishes adjacent floating-point values"
+    )]
+    if units / scale == value {
+        return units.to_i128()?.checked_mul(10_i128.pow(u32::from(digits)));
+    }
+
+    // Directed conversion to the raw scale composes with rounding on a coarser grid.
+    let bits = value.to_bits();
+    let negative = value.is_sign_negative();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    if exponent == 0x7ff {
+        return None;
+    }
+
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (significand, shift) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1_u64 << 52), exponent - 1075)
+    };
+    let scaled = u128::from(significand) * 10_u128.pow(FIXED_PRECISION as u32);
+    let round_away = matches!(side, OrderSide::Buy) == negative;
+    let magnitude = if shift >= 0 {
+        let shift = shift as u32;
+        scaled.checked_mul(1_u128.checked_shl(shift)?)?
+    } else {
+        let shift = shift.unsigned_abs();
+        let quotient = scaled.checked_shr(shift).unwrap_or(0);
+        let remainder = scaled != quotient.checked_shl(shift).unwrap_or(0);
+        quotient + u128::from(round_away && remainder)
+    };
+
+    let raw = i128::try_from(magnitude).ok()?;
+    Some(if negative { -raw } else { raw })
 }
 
 #[cfg(test)]
@@ -3045,7 +3222,7 @@ mod tests {
         data::{BarSpecification, BarType, QuoteTick},
         enums::{AggregationSource, AggressorSide, BarAggregation, PriceType},
         identifiers::InstrumentId,
-        instruments::{CurrencyPair, Equity, Instrument, InstrumentAny, stubs::*},
+        instruments::{CurrencyPair, Equity, Instrument, InstrumentAny, TickSchemeRule, stubs::*},
         types::{Price, Quantity, price::PRICE_RAW_MAX},
     };
     use parking_lot::Mutex;
@@ -8537,17 +8714,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case(10.03, 10.07, Price::from("10.00"), Price::from("10.10"))]
-    #[case(-10.07, -10.03, Price::from("-10.10"), Price::from("-10.00"))]
+    #[case("10.03", "10.07", Price::from("10.00"), Price::from("10.10"))]
+    #[case("-10.07", "-10.03", Price::from("-10.10"), Price::from("-10.00"))]
+    #[case("0.15", "0.15", Price::from("0.15"), Price::from("0.15"))]
+    #[case("-0.15", "0.35", Price::from("-0.15"), Price::from("0.35"))]
+    #[case("0", "0", Price::from("0.00"), Price::from("0.00"))]
     fn test_fixed_tick_scheme_rounder_rounds_bid_and_ask_outward(
-        #[case] raw_bid: f64,
-        #[case] raw_ask: f64,
+        #[case] raw_bid: &str,
+        #[case] raw_ask: &str,
         #[case] expected_bid: Price,
         #[case] expected_ask: Price,
     ) {
-        let rounder = FixedTickSchemeRounder::new(Price::from("0.05")).unwrap();
+        let rounder = FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap();
 
-        let (bid, ask) = rounder.round_prices(raw_bid, raw_ask, 2);
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let raw_bid = i128::from(Price::from(raw_bid).raw());
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let raw_ask = i128::from(Price::from(raw_ask).raw());
+        let (bid, ask) = rounder.round_prices(raw_bid, raw_ask, 2).unwrap();
 
         assert_eq!(bid, expected_bid);
         assert_eq!(ask, expected_ask);
@@ -8556,30 +8740,49 @@ mod tests {
     #[rstest]
     #[case(
         Price::from("9000000000.000000001"),
-        -1.0,
+        "-1",
         Price::from("-9000000000.000000001"),
         Price::from("0.000000000")
     )]
     #[case(
         Price::from("4000000000.000000001"),
-        -4_000_000_001.0,
+        "-4000000001",
         Price::from("-8000000000.000000002"),
         Price::from("-4000000000.000000001")
     )]
+    #[case(
+        Price::from("0.000000001"),
+        "-9000000000.000000001",
+        Price::from("-9000000000.000000001"),
+        Price::from("-9000000000.000000001")
+    )]
     fn test_fixed_tick_scheme_rounder_preserves_exact_negative_prices(
         #[case] tick: Price,
-        #[case] raw: f64,
+        #[case] raw: &str,
         #[case] expected_bid: Price,
         #[case] expected_ask: Price,
     ) {
-        let rounder = FixedTickSchemeRounder::new(tick).unwrap();
+        let rounder = FixedTickSchemeRounder::new(tick, tick.precision).unwrap();
 
-        let (bid, ask) = rounder.round_prices(raw, raw, tick.precision);
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let raw = i128::from(Price::from(raw).raw());
+        let (bid, ask) = rounder.round_prices(raw, raw, tick.precision).unwrap();
 
         assert_eq!(bid, expected_bid);
         assert_eq!(ask, expected_ask);
         assert_eq!(bid.precision, expected_bid.precision);
         assert_eq!(ask.precision, expected_ask.precision);
+    }
+
+    #[rstest]
+    fn test_fixed_tick_scheme_rounder_rejects_incompatible_precision() {
+        assert!(FixedTickSchemeRounder::new(Price::from("0.05"), 0).is_err());
+    }
+
+    #[rstest]
+    fn test_fixed_tick_scheme_rounder_rejects_unrepresentable_price() {
+        let rounder = FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap();
+        assert!(rounder.round_prices(i128::MAX, i128::MAX, 2).is_err());
     }
 
     #[rstest]
@@ -8825,8 +9028,8 @@ mod tests {
         let quotes = handler.lock();
         assert_eq!(quotes.len(), 1);
         let q = &quotes[0];
-        assert_eq!(q.bid_size.as_f64(), 30.0);
-        assert_eq!(q.ask_size.as_f64(), 20.0);
+        assert_eq!(q.bid_size, Quantity::from(30));
+        assert_eq!(q.ask_size, Quantity::from(20));
     }
 
     #[rstest]
@@ -9044,7 +9247,608 @@ mod tests {
     }
 
     #[rstest]
-    fn test_spread_quote_option_vega_weighting(equity_aapl: Equity) {
+    #[case::exact_price(2, 0, ("8", "10"), ("0.80", "0.95"), ("4", "5"))]
+    #[case::one_sided(-2, 0, ("0", "9"), ("-0.70", "-0.55"), ("4", "0"))]
+    #[case::whole(2, 0, ("7", "9"), ("0.80", "0.95"), ("3", "4"))]
+    #[case::negative(-2, 0, ("7", "9"), ("-0.70", "-0.55"), ("4", "3"))]
+    #[case::zero(2, 0, ("1", "1"), ("0.80", "0.95"), ("0", "0"))]
+    #[case::fractional(2, 1, ("7.1", "9.1"), ("0.80", "0.95"), ("3.5", "4.5"))]
+    fn test_spread_quote_net_prices_are_exact_and_sizes_floor_to_whole_packages(
+        equity_aapl: Equity,
+        #[case] ratio: i64,
+        #[case] size_precision: u8,
+        #[case] leg_sizes: (&str, &str),
+        #[case] expected_prices: (&str, &str),
+        #[case] expected_sizes: (&str, &str),
+    ) {
+        let leg1 = equity_aapl.id();
+        let leg2 = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let legs = [(leg1, ratio), (leg2, 1)];
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let rounder = FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap();
+
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &legs,
+            true,
+            2,
+            size_precision,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            Some(Box::new(rounder)),
+        );
+
+        let ts = UnixNanos::from(1_000_000_000);
+        agg.handle_quote_tick(QuoteTick::new(
+            leg1,
+            Price::from("0.35"),
+            Price::from("0.40"),
+            Quantity::from(leg_sizes.0),
+            Quantity::from(leg_sizes.1),
+            ts,
+            ts,
+        ));
+        agg.handle_quote_tick(QuoteTick::new(
+            leg2,
+            Price::from("0.10"),
+            Price::from("0.15"),
+            Quantity::from(100),
+            Quantity::from(100),
+            ts,
+            ts,
+        ));
+
+        let quotes = handler.lock();
+        assert_eq!(quotes.len(), 1);
+        let q = &quotes[0];
+        assert_eq!(q.bid_size, Quantity::from(expected_sizes.0));
+        assert_eq!(q.ask_size, Quantity::from(expected_sizes.1));
+        assert_eq!(q.bid_price, Price::from(expected_prices.0));
+        assert_eq!(q.ask_price, Price::from(expected_prices.1));
+        assert_eq!(q.bid_price.precision, 2);
+        assert_eq!(q.ask_price.precision, 2);
+        assert_eq!(q.bid_size.precision, size_precision);
+        assert_eq!(q.ask_size.precision, size_precision);
+        assert_eq!(q.instrument_id, spread_id);
+        assert_eq!(q.ts_event, ts);
+        assert_eq!(q.ts_init, ts);
+    }
+
+    #[rstest]
+    #[case::large_ratio(
+        &[("9000000000", 9_000_000_000_000_000_000), ("9000000000", -9_000_000_000_000_000_000)],
+        "0.00", "0.00", "0"
+    )]
+    #[case::min_ratio(&[("1", i64::MIN), ("1", i64::MAX), ("1", 1)], "0.00", "0.00", "0")]
+    #[cfg_attr(not(feature = "high-precision"), case::mixed_precision_below(
+        &[("1.00", 1), ("0.000000001", -1)], "0.99", "1.00", "100"
+    ))]
+    #[cfg_attr(feature = "high-precision", case::mixed_precision_below(
+        &[("1.00", 1), ("0.0000000000000001", -1)], "0.99", "1.00", "100"
+    ))]
+    #[cfg_attr(not(feature = "high-precision"), case::mixed_precision_above(
+        &[("1.00", 1), ("0.000000001", 1)], "1.00", "1.01", "100"
+    ))]
+    #[cfg_attr(feature = "high-precision", case::mixed_precision_above(
+        &[("1.00", 1), ("0.0000000000000001", 1)], "1.00", "1.01", "100"
+    ))]
+    #[case::large_sum_cancellation(
+        &[("9000000000", 9_000_000_000_000_000_000), ("9000000000", 9_000_000_000_000_000_000),
+          ("9000000000", 9_000_000_000_000_000_000), ("9000000000", -9_000_000_000_000_000_000),
+          ("9000000000", -9_000_000_000_000_000_000), ("9000000000", -9_000_000_000_000_000_000)],
+        "0.00", "0.00", "0"
+    )]
+    #[cfg_attr(feature = "high-precision", case::high_precision_cancellation(
+        &[("10000000000000.0000000000000006", 1), ("10000000000000.0000000000000000", -1),
+          ("0.0099999999999994", 1)],
+        "0.01", "0.01", "100"
+    ))]
+    #[case::between_positive(&[("1.003", 1), ("0.001", 1)], "1.00", "1.01", "100")]
+    #[case::between_negative(&[("1.003", -1), ("0.001", -1)], "-1.01", "-1.00", "100")]
+    fn test_spread_quote_exact_net_price(
+        #[case] legs: &[(&str, i64)],
+        #[case] bid: &str,
+        #[case] ask: &str,
+        #[case] size: &str,
+        #[values(false, true)] use_rounder: bool,
+    ) {
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let leg_ids: Vec<_> = legs
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, ratio))| (InstrumentId::from(format!("LEG{i}.XNAS").as_str()), ratio))
+            .collect();
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let rounder = use_rounder.then(|| {
+            Box::new(FixedTickSchemeRounder::new(Price::from("0.01"), 2).unwrap())
+                as Box<dyn SpreadPriceRounder>
+        });
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &leg_ids,
+            true,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            rounder,
+        );
+        let ts = UnixNanos::from(1_000_000_000);
+        for ((leg_id, _), (price, _)) in leg_ids.iter().zip(legs) {
+            let price = Price::from(*price);
+            let size = Quantity::from(100);
+            agg.handle_quote_tick(QuoteTick::new(*leg_id, price, price, size, size, ts, ts));
+        }
+        let expected = QuoteTick::new(
+            spread_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(size),
+            Quantity::from(size),
+            ts,
+            ts,
+        );
+        let quotes = handler.lock();
+        assert_eq!(*quotes, vec![expected]);
+        assert_eq!(quotes[0].bid_price.precision, 2);
+        assert_eq!(quotes[0].ask_price.precision, 2);
+        assert_eq!(quotes[0].bid_size.precision, 0);
+        assert_eq!(quotes[0].ask_size.precision, 0);
+    }
+
+    #[rstest]
+    fn test_spread_quote_mixed_precision_one_raw_unit() {
+        let leg1 = InstrumentId::from("AAPL.XNAS");
+        let leg2 = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg1, 1), (leg2, -1)],
+            true,
+            FIXED_PRECISION,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            None,
+        );
+        let ts = UnixNanos::from(1);
+        let size = Quantity::from(1);
+        let price = Price::from("1.00");
+        agg.handle_quote_tick(QuoteTick::new(leg1, price, price, size, size, ts, ts));
+        let bid = Price::from_raw(price.raw() - 1, FIXED_PRECISION);
+        let ask = Price::from_raw(price.raw(), FIXED_PRECISION);
+        agg.handle_quote_tick(QuoteTick::new(leg2, bid, ask, size, size, ts, ts));
+        let expected = QuoteTick::new(
+            spread_id,
+            Price::zero(FIXED_PRECISION),
+            Price::from_raw(1, FIXED_PRECISION),
+            size,
+            size,
+            ts,
+            ts,
+        );
+        assert_eq!(*handler.lock(), vec![expected]);
+        assert_eq!(handler.lock()[0].bid_price.precision, FIXED_PRECISION);
+        assert_eq!(handler.lock()[0].ask_price.precision, FIXED_PRECISION);
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    #[case(1)]
+    #[case(-1)]
+    fn test_net_price_sum_reconstructs_opposite_signed_remainder(#[case] sign: i64) {
+        let mut sum = NetPriceSum::default();
+        for (price, ratio) in [
+            ("10000000000000", 1_701_411_834),
+            ("1", 6_046_923_173_169),
+            ("0.5", -1),
+        ] {
+            sum.add(Price::from(price).raw(), sign * ratio).unwrap();
+        }
+        let scale = NetPriceSum::SCALE;
+        let expected = (i128::MAX / scale) * scale + scale / 2;
+        assert_eq!(sum.raw(), Some(expected * i128::from(sign)));
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_spread_quote_rejects_unrepresentable_net_price(#[case] use_rounder: bool) {
+        struct SpreadLogCapture;
+
+        impl log::Log for SpreadLogCapture {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.target() == "nautilus_data::aggregation"
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    let message = record.args().to_string();
+                    if message.contains("ERROR-SPREAD.XNAS") {
+                        SPREAD_LOGS.with_borrow_mut(|logs| logs.push((record.level(), message)));
+                    }
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        thread_local! {
+            static SPREAD_LOGS: RefCell<Vec<(log::Level, String)>> = const { RefCell::new(Vec::new()) };
+        }
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            log::set_logger(&SpreadLogCapture).unwrap();
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        SPREAD_LOGS.with_borrow_mut(Vec::clear);
+
+        let leg1 = InstrumentId::from("AAPL.XNAS");
+        let leg2 = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("ERROR-SPREAD.XNAS");
+        let legs = [(leg1, 2), (leg2, 1)];
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let rounder = use_rounder.then(|| {
+            Box::new(FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap())
+                as Box<dyn SpreadPriceRounder>
+        });
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &legs,
+            true,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            rounder,
+        );
+
+        let ts = UnixNanos::from(1_000_000_000);
+        let size = Quantity::from(100);
+        let price = Price::max(2);
+        agg.handle_quote_tick(QuoteTick::new(leg1, price, price, size, size, ts, ts));
+        let price = Price::from("0.10");
+        agg.handle_quote_tick(QuoteTick::new(leg2, price, price, size, size, ts, ts));
+        agg.handle_quote_tick(QuoteTick::new(leg2, price, price, size, size, ts, ts));
+        assert!(handler.lock().is_empty());
+        let reason_a = "spread price exceeds price range";
+        assert_eq!(agg.quote_build_error.as_deref(), Some(reason_a));
+
+        let mut invalid_price = price;
+        invalid_price.precision = 255;
+        let reason_b = format!(
+            "invalid precision for leg {leg1}: Fixed-point precision 255 exceeds maximum float precision 16"
+        );
+        let invalid = QuoteTick::new(leg1, invalid_price, invalid_price, size, size, ts, ts);
+        agg.handle_quote_tick(invalid);
+        agg.handle_quote_tick(invalid);
+        assert_eq!(agg.quote_build_error.as_deref(), Some(reason_b.as_str()));
+
+        agg.handle_quote_tick(QuoteTick::new(leg1, price, price, size, size, ts, ts));
+        let expected = QuoteTick::new(
+            spread_id,
+            Price::from("0.30"),
+            Price::from("0.30"),
+            Quantity::from(50),
+            Quantity::from(50),
+            ts,
+            ts,
+        );
+        assert_eq!(*handler.lock(), vec![expected]);
+        assert!(agg.quote_build_error.is_none());
+        let messages = SPREAD_LOGS.with_borrow_mut(std::mem::take);
+        assert_eq!(
+            messages,
+            vec![
+                (
+                    log::Level::Error,
+                    format!("Cannot build spread quote for {spread_id}: {reason_a}")
+                ),
+                (
+                    log::Level::Error,
+                    format!("Cannot build spread quote for {spread_id}: {reason_b}")
+                ),
+                (
+                    log::Level::Info,
+                    format!("Recovered spread quote construction for {spread_id}")
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case(0.15, "0.15", "0.15", "0.15", "0.15")]
+    #[case(1.07, "1.07", "1.07", "1.05", "1.10")]
+    #[case(-22.39, "-22.39", "-22.39", "-22.40", "-22.35")]
+    #[case(1.0_f64.next_down(), "0.99", "1.00", "0.95", "1.00")]
+    #[case(1.0_f64.next_up(), "1.00", "1.01", "1.00", "1.05")]
+    #[case((-1.0_f64).next_down(), "-1.01", "-1.00", "-1.05", "-1.00")]
+    #[case((-1.0_f64).next_up(), "-1.00", "-0.99", "-1.00", "-0.95")]
+    #[case(1.0, "1.00", "1.00", "1.00", "1.00")]
+    #[case(0.0, "0.00", "0.00", "0.00", "0.00")]
+    #[case(1e-30, "0.00", "0.01", "0.00", "0.05")]
+    #[case(-1e-30, "-0.01", "0.00", "-0.05", "0.00")]
+    #[case(0.1 + 0.2, "0.30", "0.31", "0.30", "0.35")]
+    #[case(-0.1 - 0.2, "-0.31", "-0.30", "-0.35", "-0.30")]
+    fn test_vega_price_rounds_outward(
+        #[case] value: f64,
+        #[case] precision_bid: &str,
+        #[case] precision_ask: &str,
+        #[case] tick_bid: &str,
+        #[case] tick_ask: &str,
+    ) {
+        let bid = vega_price_to_raw(value, 2, OrderSide::Buy).unwrap();
+        let ask = vega_price_to_raw(value, 2, OrderSide::Sell).unwrap();
+        let step = 10_i128.pow(u32::from(FIXED_PRECISION - 2));
+        let precision_prices = (
+            round_raw_spread_price(bid, step, 2, OrderSide::Buy).unwrap(),
+            round_raw_spread_price(ask, step, 2, OrderSide::Sell).unwrap(),
+        );
+        let rounder = FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap();
+        let tick_prices = rounder.round_prices(bid, ask, 2).unwrap();
+
+        assert_eq!(
+            precision_prices,
+            (Price::from(precision_bid), Price::from(precision_ask))
+        );
+        assert_eq!(tick_prices, (Price::from(tick_bid), Price::from(tick_ask)));
+    }
+
+    #[rstest]
+    fn test_vega_price_rounding_matches_fixed_tick_scheme() {
+        let tick = Price::from("0.05");
+        let rounder = FixedTickSchemeRounder::new(tick, 2).unwrap();
+        let scheme = FixedTickScheme::new_with_precision(tick, 2).unwrap();
+
+        for value in [
+            0.0,
+            0.15,
+            0.15_f64.next_down(),
+            0.15_f64.next_up(),
+            1.07,
+            -22.39,
+            1.0_f64.next_down(),
+            1.0_f64.next_up(),
+            (-1.0_f64).next_down(),
+            (-1.0_f64).next_up(),
+            0.1 + 0.2,
+            -0.1 - 0.2,
+            1e-30,
+            -1e-30,
+        ] {
+            let bid = vega_price_to_raw(value, 2, OrderSide::Buy).unwrap();
+            let ask = vega_price_to_raw(value, 2, OrderSide::Sell).unwrap();
+            let (bid, ask) = rounder.round_prices(bid, ask, 2).unwrap();
+            assert_eq!(Some(bid), scheme.next_bid_price(value, 0, 2));
+            assert_eq!(Some(ask), scheme.next_ask_price(value, 0, 2));
+        }
+    }
+
+    #[rstest]
+    #[case(false, "-22.39", "-22.39")]
+    #[case(true, "-22.40", "-22.35")]
+    fn test_spread_quote_vega_on_grid(
+        #[case] use_rounder: bool,
+        #[case] expected_bid: &str,
+        #[case] expected_ask: &str,
+    ) {
+        let leg1 = InstrumentId::from("CALL.XNAS");
+        let leg2 = InstrumentId::from("PUT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut provider = MapVegaProvider::new();
+        provider.insert(leg1, 1.0);
+        provider.insert(leg2, 1.0);
+        let rounder = use_rounder.then(|| {
+            Box::new(FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap())
+                as Box<dyn SpreadPriceRounder>
+        });
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg1, 1), (leg2, -1)],
+            false,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            false,
+            60,
+            Some(Box::new(provider)),
+            rounder,
+        );
+        let ts = UnixNanos::from(1);
+        let size = Quantity::from(100);
+
+        for (leg, bid, ask) in [(leg1, "21.92", "22.16"), (leg2, "44.42", "44.44")] {
+            let bid = Price::from(bid);
+            let ask = Price::from(ask);
+            agg.handle_quote_tick(QuoteTick::new(leg, bid, ask, size, size, ts, ts));
+        }
+
+        let expected = QuoteTick::new(
+            spread_id,
+            Price::from(expected_bid),
+            Price::from(expected_ask),
+            size,
+            size,
+            ts,
+            ts,
+        );
+        assert_eq!(*handler.lock(), vec![expected]);
+    }
+
+    #[rstest]
+    #[case::positive(false, 1, (1.0_f64.next_up(), 1.0), Some(("0.99", "1.01")))]
+    #[case::positive_tick(true, 1, (1.0_f64.next_up(), 1.0), Some(("0.95", "1.05")))]
+    #[case::negative(false, -1, (1.0_f64.next_up(), 1.0), Some(("-1.01", "-0.99")))]
+    #[case::negative_tick(true, -1, (1.0_f64.next_up(), 1.0), Some(("-1.05", "-0.95")))]
+    #[case::finite_raw_overflow(false, 1, (1e-20, 1e20), None)]
+    #[case::finite_model_overflow(true, 1, (1e-20, 1e-1), None)]
+    #[case::nonfinite(false, 1, (f64::NAN, 1.0), Some(("-1.00", "3.00")))]
+    #[case::nonfinite_tick(true, 1, (f64::INFINITY, 1.0), Some(("-1.00", "3.00")))]
+    fn test_spread_quote_vega_boundary_and_range(
+        #[case] use_rounder: bool,
+        #[case] ratio: i64,
+        #[case] vegas: (f64, f64),
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let leg1 = InstrumentId::from("AAPL.XNAS");
+        let leg2 = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let legs = [(leg1, ratio), (leg2, -ratio)];
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut provider = MapVegaProvider::new();
+        provider.insert(leg1, vegas.0);
+        provider.insert(leg2, vegas.1);
+        let rounder = use_rounder.then(|| {
+            Box::new(FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap())
+                as Box<dyn SpreadPriceRounder>
+        });
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &legs,
+            false,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            false,
+            60,
+            Some(Box::new(provider)),
+            rounder,
+        );
+
+        let ts = UnixNanos::from(1_000_000_000);
+        let size = Quantity::from(100);
+        for (leg, bid, ask) in [(leg1, "1.00", "3.00"), (leg2, "0.00", "2.00")] {
+            let bid = Price::from(bid);
+            let ask = Price::from(ask);
+            agg.handle_quote_tick(QuoteTick::new(leg, bid, ask, size, size, ts, ts));
+        }
+        let expected = expected.map(|(bid, ask)| {
+            QuoteTick::new(
+                spread_id,
+                Price::from(bid),
+                Price::from(ask),
+                size,
+                size,
+                ts,
+                ts,
+            )
+        });
+        assert_eq!(handler.lock().as_slice(), expected.as_slice());
+        assert_eq!(agg.quote_build_error.is_some(), expected.is_none());
+        assert_eq!(
+            agg.vega_pricing_temporarily_disabled,
+            !vegas.0.is_finite() || !vegas.1.is_finite()
+        );
+    }
+
+    #[rstest]
+    #[case(true, "spread rounder returned incorrect price precision")]
+    #[case(false, "custom rounder rejected price")]
+    fn test_spread_quote_rejects_invalid_rounder_output(
+        #[case] wrong_precision: bool,
+        #[case] expected_error: &str,
+    ) {
+        struct InvalidRounder(bool);
+
+        impl SpreadPriceRounder for InvalidRounder {
+            fn round_prices(&self, _: i128, _: i128, _: u8) -> anyhow::Result<(Price, Price)> {
+                if self.0 {
+                    Ok((Price::from("0.990"), Price::from("1.010")))
+                } else {
+                    anyhow::bail!("custom rounder rejected price");
+                }
+            }
+        }
+
+        let leg1 = InstrumentId::from("AAPL.XNAS");
+        let leg2 = InstrumentId::from("MSFT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg1, 1), (leg2, -1)],
+            true,
+            2,
+            0,
+            Box::new(record),
+            clock,
+            false,
+            None,
+            0,
+            true,
+            60,
+            None,
+            Some(Box::new(InvalidRounder(wrong_precision))),
+        );
+        let ts = UnixNanos::from(1);
+        let size = Quantity::from(1);
+
+        for leg in [leg1, leg2] {
+            agg.handle_quote_tick(QuoteTick::new(
+                leg,
+                Price::from("1.00"),
+                Price::from("1.00"),
+                size,
+                size,
+                ts,
+                ts,
+            ));
+        }
+        assert!(handler.lock().is_empty());
+        assert_eq!(agg.quote_build_error.as_deref(), Some(expected_error));
+    }
+
+    #[rstest]
+    #[case(0.15, "-1.03", "-0.97")]
+    #[case(f64::NAN, "-1.20", "-0.80")]
+    fn test_spread_quote_option_vega_weighting(
+        equity_aapl: Equity,
+        #[case] vega: f64,
+        #[case] bid: &str,
+        #[case] ask: &str,
+    ) {
         let instrument = InstrumentAny::Equity(equity_aapl);
         let leg1 = instrument.id();
         let leg2 = InstrumentId::from("MSFT.XNAS");
@@ -9054,7 +9858,7 @@ mod tests {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
 
         let mut vega_provider = MapVegaProvider::new();
-        vega_provider.insert(leg1, 0.15);
+        vega_provider.insert(leg1, vega);
         vega_provider.insert(leg2, 0.12);
 
         let mut agg = SpreadQuoteAggregator::new(
@@ -9097,8 +9901,8 @@ mod tests {
         assert_eq!(quotes.len(), 1);
         let q = &quotes[0];
         assert_eq!(q.instrument_id, spread_id);
-        assert_eq!(q.bid_price, Price::from("-1.02"));
-        assert_eq!(q.ask_price, Price::from("-0.98"));
+        assert_eq!(q.bid_price, Price::from(bid));
+        assert_eq!(q.ask_price, Price::from(ask));
         assert_eq!(q.bid_size, Quantity::from(100));
         assert_eq!(q.ask_size, Quantity::from(100));
         assert_eq!(q.ts_event, ts);
@@ -9297,7 +10101,7 @@ mod tests {
         let legs = vec![(leg1, 1_i64), (leg2, -1_i64)];
         let (handler, record) = recording_handler();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let rounder = FixedTickSchemeRounder::new(Price::from("0.01")).unwrap();
+        let rounder = FixedTickSchemeRounder::new(Price::from("0.01"), 2).unwrap();
 
         let mut agg = SpreadQuoteAggregator::new(
             spread_id,
@@ -9338,9 +10142,8 @@ mod tests {
         let quotes = handler.lock();
         assert_eq!(quotes.len(), 1);
         let q = &quotes[0];
-        assert!(q.bid_price.as_f64() < 0.0);
-        assert!(q.ask_price.as_f64() < 0.0);
-        assert!(q.bid_price < q.ask_price);
+        assert_eq!(q.bid_price, Price::from("-10.10"));
+        assert_eq!(q.ask_price, Price::from("-9.90"));
     }
 
     #[rstest]
