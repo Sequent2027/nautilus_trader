@@ -1657,12 +1657,13 @@ mod tests {
     }
 
     #[rstest]
-    fn test_snapshot_reads_clamped_calendar_close() {
+    fn test_snapshot_reads_next_calendar_close_after_gap() {
         let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
             .register_message_bus();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let start = UnixNanos::from("2026-01-15T00:00:00Z".parse::<Timestamp>().unwrap());
         let late = UnixNanos::from("2026-03-15T00:00:00Z".parse::<Timestamp>().unwrap());
+        let next_close = UnixNanos::from("2026-04-01T00:00:00Z".parse::<Timestamp>().unwrap());
         clock.borrow_mut().set_time(start);
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
@@ -1699,7 +1700,7 @@ mod tests {
             [BarAggregationSnapshot {
                 bar_type,
                 forming: None,
-                next_close: Some(late)
+                next_close: Some(next_close)
             }]
         );
     }

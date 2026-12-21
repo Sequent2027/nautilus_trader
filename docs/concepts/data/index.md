@@ -512,8 +512,9 @@ holidays, or early closes.
 #### Host clock interruptions
 
 **Keep the host clock synchronized** and avoid suspending it during live trading.
-A clock step or host resume can shift internal time bar closes until the process restarts.
-Timestamps can stay on the scheduled grid. Overdue calendar bars can carry off-grid timestamps.
+A clock step or host resume can shift fixed-interval time bar closes until the process restarts.
+Calendar bar timestamps stay on the scheduled grid. A later timer event or tick closes intervening
+calendar intervals according to the empty-bar configuration.
 
 1. **Pause trading.** Shut down the [live node](../live.md#live-node-lifecycle) gracefully. Verify
    clock synchronization.
