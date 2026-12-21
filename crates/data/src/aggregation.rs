@@ -2996,25 +2996,22 @@ impl SpreadQuoteAggregator {
             .context("vega ask exceeds raw range")?;
         let (bid, ask) = self.round_prices(raw_bid, raw_ask)?;
         if bid.raw() == ask.raw() {
-            // Move just outside the locked grid price so the rounder selects the adjacent ticks.
+            // Move just above the locked grid price so the rounder selects the next ask tick.
             #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
-            let raw = i128::from(bid.raw());
-            let raw_bid = raw
-                .checked_sub(1)
-                .context("spread price rounding overflow")?;
+            let raw = i128::from(ask.raw());
             let raw_ask = raw
                 .checked_add(1)
                 .context("spread price rounding overflow")?;
-            let (widened_bid, widened_ask) = self.round_prices(raw_bid, raw_ask)?;
+            let (_, widened_ask) = self.round_prices(raw, raw_ask)?;
             anyhow::ensure!(
-                widened_bid.raw() < bid.raw() && widened_ask.raw() > ask.raw(),
+                widened_ask.raw() > ask.raw(),
                 "spread rounder did not widen locked vega prices"
             );
             anyhow::ensure!(
-                widened_bid.raw() >= PRICE_RAW_MIN && widened_ask.raw() <= PRICE_RAW_MAX,
+                widened_ask.raw() <= PRICE_RAW_MAX,
                 "spread price exceeds price range"
             );
-            return Ok((widened_bid, widened_ask));
+            return Ok((bid, widened_ask));
         }
 
         Ok((bid, ask))
@@ -9679,8 +9676,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::precision(false, false, ("21.92", "22.16"), ("44.42", "44.44"), "-22.40", "-22.38")]
-    #[case::fixed_tick(false, true, ("21.75", "22.25"), ("44.25", "44.75"), "-22.55", "-22.45")]
+    #[case::precision(false, false, ("21.92", "22.16"), ("44.42", "44.44"), "-22.39", "-22.38")]
+    #[case::fixed_tick(false, true, ("21.75", "22.25"), ("44.25", "44.75"), "-22.50", "-22.45")]
     #[case::unlocked(false, true, ("21.92", "22.16"), ("44.42", "44.44"), "-22.40", "-22.35")]
     #[case::net_precision(true, false, ("22.00", "22.00"), ("44.50", "44.50"), "-22.50", "-22.50")]
     #[case::net_fixed_tick(true, true, ("22.00", "22.00"), ("44.50", "44.50"), "-22.50", "-22.50")]
@@ -9743,11 +9740,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::upper(Price::max(0), Price::from("-1"))]
-    #[case::lower(Price::min(0), Price::from("1"))]
-    fn test_spread_quote_rejects_unrepresentable_vega_width(
+    #[case::upper(Price::max(0), Price::from("-1"), false)]
+    #[case::lower(Price::min(0), Price::from("1"), true)]
+    fn test_spread_quote_vega_width_at_price_bounds(
         #[case] limit: Price,
         #[case] offset: Price,
+        #[case] can_widen: bool,
         #[values(false, true)] use_rounder: bool,
     ) {
         let leg1 = InstrumentId::from("CALL.XNAS");
@@ -9793,11 +9791,25 @@ mod tests {
         agg.handle_quote_tick(quote);
         agg.handle_quote_tick(quote);
 
-        assert!(handler.lock().is_empty());
-        assert_eq!(
-            agg.quote_build_error.as_deref(),
-            Some("spread price exceeds price range")
-        );
+        if can_widen {
+            let expected = QuoteTick::new(
+                spread_id,
+                limit,
+                limit.checked_add(Price::from("1")).unwrap(),
+                size,
+                size,
+                ts,
+                ts,
+            );
+            assert_eq!(*handler.lock(), vec![expected, expected]);
+            assert!(agg.quote_build_error.is_none());
+        } else {
+            assert!(handler.lock().is_empty());
+            assert_eq!(
+                agg.quote_build_error.as_deref(),
+                Some("spread price exceeds price range")
+            );
+        }
         assert!(!agg.vega_pricing_temporarily_disabled);
     }
 

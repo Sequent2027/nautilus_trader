@@ -36,11 +36,11 @@ spread prices. Aggregation uses the spread price precision when no tick-scheme r
 A fixed tick rounder requires a tick representable at the spread price precision. Vega-weighted
 prices follow the tick-scheme float boundary convention: the nearest floating-point value to an
 exact grid price counts as on-grid. Values immediately above or below it round outward to the
-next eligible tick. If the rounded vega bid and ask are equal, the aggregator moves the bid down
-one tick and the ask up one tick. Missing vega information or non-finite calculated prices use net
-leg pricing during the vega pricing timeout. Aggregation suppresses quotes with finite prices that
-cannot be represented, and logs a new construction failure when its reason changes and once when
-construction recovers.
+next eligible tick. If the rounded vega bid and ask are equal, the aggregator keeps the bid at
+the locked price and moves the ask up one tick. Missing vega information or non-finite calculated
+prices use net leg pricing during the vega pricing timeout. Aggregation suppresses quotes with finite
+prices that cannot be represented, and logs a new construction failure when its reason changes and
+once when construction recovers.
 
 The executable spread size on each side is the smallest available leg size on its execution side
 divided by the absolute leg ratio. The aggregator rounds that quantity down to the spread's size
