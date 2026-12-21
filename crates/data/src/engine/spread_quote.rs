@@ -77,7 +77,7 @@ impl DataEngine {
             msgbus::publish_quote(topic, &quote);
         });
 
-        let aggregator = Rc::new(RefCell::new(SpreadQuoteAggregator::new(
+        let mut aggregator = SpreadQuoteAggregator::new(
             instrument_id,
             &legs,
             matches!(
@@ -104,7 +104,13 @@ impl DataEngine {
                 .unwrap_or(60),
             None,
             None,
-        )));
+        );
+        aggregator.set_max_quote_age_ns(
+            cmd.params
+                .as_ref()
+                .and_then(|params| params.get_u64("max_quote_age_ns")),
+        );
+        let aggregator = Rc::new(RefCell::new(aggregator));
 
         let mut handlers = Vec::with_capacity(legs.len());
         for (leg_id, _) in &legs {

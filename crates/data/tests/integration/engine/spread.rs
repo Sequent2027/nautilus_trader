@@ -215,6 +215,78 @@ fn test_subscribe_spread_quotes_with_zero_interval_publishes_spread_quote(
 }
 
 #[rstest]
+fn test_subscribe_spread_quotes_max_quote_age(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+
+    let (handler, saver) =
+        get_typed_message_saving_handler::<QuoteTick>(Some(Ustr::from("spread-quotes-max-age")));
+    let spread_topic = switchboard::get_quotes_topic(spread_id);
+    msgbus::subscribe_quotes(spread_topic.into(), handler, None);
+
+    let params = serde_json::from_value(json!({
+        "aggregate_spread_quotes": true,
+        "update_interval_seconds": 0,
+        "max_quote_age_ns": 500,
+    }))
+    .unwrap();
+    let sub = SubscribeQuotes::new(
+        spread_id,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        Some(params),
+    );
+    data_engine.execute(DataCommand::Subscribe(SubscribeCommand::Quotes(sub)));
+
+    let quote = |id, bid: &str, ask: &str, bid_size, ask_size, ts: u64| {
+        QuoteTick::new(
+            id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(bid_size),
+            Quantity::from(ask_size),
+            ts.into(),
+            ts.into(),
+        )
+    };
+    data_engine.process_data(Data::Quote(quote(
+        leg_a, "101.00", "102.00", 5_u64, 6_u64, 1_000,
+    )));
+    data_engine.process_data(Data::Quote(quote(leg_b, "99.00", "100.00", 7, 8, 2_000)));
+    let quotes_after_stale_leg = saver.get_messages();
+    data_engine.process_data(Data::Quote(quote(leg_a, "102.00", "103.00", 5, 6, 2_100)));
+
+    assert!(quotes_after_stale_leg.is_empty());
+    assert_eq!(
+        saver.get_messages(),
+        vec![quote(spread_id, "2.00", "4.00", 5, 6, 2_100)]
+    );
+}
+
+#[rstest]
 fn test_subscribe_spread_quotes_without_exchange_endpoint_publishes_spread_quote(
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,

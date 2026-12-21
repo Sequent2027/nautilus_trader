@@ -697,7 +697,10 @@ option-chain, or DeFi inputs.
 For non-external data clients, the actor also checks these subscription routes:
 
 - Quote lists must share one route: client, synthetic, or aggregated spread. Spread routing requires
-  `aggregate_spread_quotes=true` and a cached spread instrument.
+  `aggregate_spread_quotes=true` and a cached spread instrument. Set the optional `max_quote_age_ns`
+  parameter to an unsigned integer to limit the age of each leg quote at build time (inclusive,
+  with later quote timestamps treated as age zero). The first subscription to a shared spread
+  aggregator establishes the limit, which defaults to unlimited.
 - Instrument definitions, books, status, closes, and option Greeks reject any list with multiple IDs
   and a synthetic member.
 
