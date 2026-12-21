@@ -497,6 +497,21 @@ An explicit `"UTC"` overrides a non-UTC configuration. Subscriptions sharing a l
 use the same zone. Historical requests with `"update_subscriptions": True` also share that
 instance, so a different zone is rejected. Independent request aggregators can use another zone.
 
+#### Origin offset overrides
+
+For internally aggregated time bars, pass `origin_offset` in subscription or request parameters
+to override the engine's configured offset for every time bar type in the command. The value is
+a signed 64-bit integer in nanoseconds and can be negative. For example, pass
+`params={"origin_offset": 120_000_000_000}` to align five-minute bars to closes two
+minutes past the usual boundaries. For historical aggregation requests, include the parameter
+alongside `"bar_types"`.
+
+An explicit zero removes a configured offset. When no offset is configured, omitting the
+parameter and passing zero are equivalent. Subscriptions and historical requests with
+`"update_subscriptions": True` that share an aggregator must resolve to the same exact offset.
+An offset of one full bar interval conflicts with zero. Independent historical request
+aggregators can use different offsets.
+
 #### Calendar boundaries
 
 Origin offsets apply to nominal local boundaries before DST resolution:
