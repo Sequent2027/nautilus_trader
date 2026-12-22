@@ -16,7 +16,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt::Display,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -183,7 +183,28 @@ pub struct NonceManager {
     signer_states: Arc<Mutex<HashMap<SignerId, SignerState>>>,
 }
 
+/// Process-wide nonce managers keyed by signer address (lowercase).
+///
+/// Hyperliquid tracks nonces per signer, so every client in a process that signs with the
+/// same key must draw nonces from the same generator, otherwise two independent managers
+/// can hand out the same millisecond nonce and one of the requests is rejected.
+static SHARED_MANAGERS: LazyLock<Mutex<HashMap<String, Arc<NonceManager>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 impl NonceManager {
+    /// Returns the process-wide nonce manager for the signer `address`, creating it on first use.
+    ///
+    /// The address is matched case-insensitively. All clients created with the same
+    /// credentials share the returned manager.
+    pub fn shared_for_address(address: &str) -> Arc<Self> {
+        let key = address.trim().to_ascii_lowercase();
+        SHARED_MANAGERS
+            .lock()
+            .entry(key)
+            .or_insert_with(|| Arc::new(Self::new()))
+            .clone()
+    }
+
     pub fn new() -> Self {
         Self {
             policy: NoncePolicy::default(),
@@ -273,6 +294,23 @@ mod tests {
     fn test_time_nonce_creation() {
         let nonce_ms = TimeNonce::from_millis(1_640_995_200_000);
         assert_eq!(nonce_ms.as_millis(), 1_640_995_200_000);
+    }
+
+    #[rstest]
+    fn test_shared_manager_per_address() {
+        let a = NonceManager::shared_for_address("0xAbCdEf0000000000000000000000000000000001");
+        let b = NonceManager::shared_for_address("0xabcdef0000000000000000000000000000000001");
+        let other = NonceManager::shared_for_address("0xabcdef0000000000000000000000000000000002");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &other));
+
+        // Interleaved draws from both handles never repeat
+        let signer = SignerId::from("test_signer");
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..1_000 {
+            let m = if i % 2 == 0 { &a } else { &b };
+            assert!(seen.insert(m.next(signer.clone()).unwrap().0));
+        }
     }
 
     #[rstest]

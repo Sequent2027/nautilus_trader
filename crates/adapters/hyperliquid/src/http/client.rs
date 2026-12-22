@@ -320,7 +320,11 @@ impl HyperliquidRawHttpClient {
     ) -> std::result::Result<Self, HttpClientError> {
         let signer = HyperliquidEip712Signer::new(&secrets.private_key)
             .map_err(|e| HttpClientError::from(e.to_string()))?;
-        let nonce_manager = Arc::new(NonceManager::new());
+        // Share one nonce generator per signer across all clients in the process
+        let signer_address = signer
+            .address()
+            .map_err(|e| HttpClientError::from(e.to_string()))?;
+        let nonce_manager = NonceManager::shared_for_address(&signer_address);
         let base_info = info_url(secrets.environment).to_string();
         let base_exchange = exchange_url(secrets.environment).to_string();
         let info_limiter =
@@ -5207,6 +5211,27 @@ mod tests {
             error.to_string(),
             "bad request: Unsupported action: usdClassTransfer"
         );
+    }
+
+    #[rstest]
+    fn test_clients_with_same_key_share_nonce_manager() {
+        let env = HyperliquidEnvironment::Testnet;
+        let a =
+            HyperliquidHttpClient::from_credentials(TEST_PRIVATE_KEY, None, env, 5, None).unwrap();
+        let b =
+            HyperliquidHttpClient::from_credentials(TEST_PRIVATE_KEY, None, env, 5, None).unwrap();
+        let (ma, mb) = (
+            a.inner.nonce_manager.as_ref().unwrap(),
+            b.inner.nonce_manager.as_ref().unwrap(),
+        );
+        assert!(Arc::ptr_eq(ma, mb));
+
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..200 {
+            let (client, m) = if i % 2 == 0 { (&a, ma) } else { (&b, mb) };
+            let nonce = m.next(client.inner.signer_id()).unwrap();
+            assert!(seen.insert(nonce.0), "duplicate nonce {nonce}");
+        }
     }
 
     #[rstest]
