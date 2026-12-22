@@ -127,6 +127,11 @@ pub struct HyperliquidDataClientConfig {
     /// Set to 0 to disable snapshot deadlines.
     #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
     pub book_snapshot_timeout_secs: u64,
+    /// Interval in milliseconds after which an unchanged mark price is published again.
+    ///
+    /// By default mark prices are published only when they change. `None` or 0 keeps that
+    /// behavior.
+    pub mark_price_heartbeat_ms: Option<u64>,
     /// Interval for refreshing instruments in minutes.
     ///
     /// Set to 0 to disable the periodic refresh.

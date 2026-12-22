@@ -111,6 +111,7 @@ impl HyperliquidDataClientConfig {
                 .unwrap_or(defaults.stale_stream_max_targeted_resubscribes),
             book_snapshot_timeout_secs: book_snapshot_timeout_secs
                 .unwrap_or(defaults.book_snapshot_timeout_secs),
+            mark_price_heartbeat_ms: defaults.mark_price_heartbeat_ms,
             update_instruments_interval_mins: update_instruments_interval_mins
                 .unwrap_or(defaults.update_instruments_interval_mins),
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),

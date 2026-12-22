@@ -165,6 +165,7 @@ pub struct HyperliquidWebSocketClient {
     proxy_url: Option<SecretString>,
     socket_sink: Option<SocketStateSink>,
     socket_control: Option<SocketControl>,
+    mark_price_heartbeat: Option<Duration>,
 }
 
 impl Clone for HyperliquidWebSocketClient {
@@ -201,6 +202,7 @@ impl Clone for HyperliquidWebSocketClient {
             proxy_url: self.proxy_url.clone(),
             socket_sink: self.socket_sink.clone(),
             socket_control: self.socket_control.clone(),
+            mark_price_heartbeat: self.mark_price_heartbeat,
         }
     }
 }
@@ -278,7 +280,19 @@ impl HyperliquidWebSocketClient {
             proxy_url: proxy_url.map(SecretString::from),
             socket_sink: None,
             socket_control: None,
+            mark_price_heartbeat: None,
         }
+    }
+
+    /// Republishes an unchanged mark price once `interval` has passed since it was last
+    /// published, so consumers can tell a quiet market from a silent feed.
+    ///
+    /// Hyperliquid pushes asset contexts every few seconds, but mark prices are published
+    /// only on change by default. Configure before connecting and before creating clones.
+    #[must_use]
+    pub fn with_mark_price_heartbeat(mut self, interval: Option<Duration>) -> Self {
+        self.mark_price_heartbeat = interval;
+        self
     }
 
     /// Configures socket state reporting for the underlying transport.
@@ -428,6 +442,12 @@ impl HyperliquidWebSocketClient {
                 all_dex_asset_ctxs_instrument_ids,
             )) {
                 log::error!("Failed to send CacheAllDexAssetCtxsInstrumentIds: {e}");
+            }
+
+            if let Err(e) = cmd_tx.send(HandlerCommand::SetMarkPriceHeartbeat(
+                self.mark_price_heartbeat,
+            )) {
+                log::error!("Failed to send SetMarkPriceHeartbeat: {e}");
             }
 
             *cache_sender = cmd_tx.clone();

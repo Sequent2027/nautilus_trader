@@ -22,6 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use ahash::{AHashMap, AHashSet};
@@ -142,6 +143,8 @@ pub enum HandlerCommand {
     CacheSpotFillCoins(AHashMap<Ustr, Ustr>),
     /// Flag whether the book stream for `coin` should also publish native depth snapshots.
     SetDepthSub { coin: Ustr, subscribed: bool },
+    /// Sets the interval after which an unchanged mark price is published again.
+    SetMarkPriceHeartbeat(Option<Duration>),
 }
 
 #[derive(Default)]
@@ -150,6 +153,10 @@ struct AssetContextCaches {
     index_price: AHashMap<Ustr, Decimal>,
     funding_rate: AHashMap<Ustr, Decimal>,
     open_interest: AHashMap<Ustr, Decimal>,
+    /// When set, an unchanged mark price is published again once this many nanoseconds
+    /// have passed since its last publication.
+    mark_price_heartbeat_ns: Option<u64>,
+    mark_price_published_at: AHashMap<Ustr, UnixNanos>,
 }
 
 impl AssetContextCaches {
@@ -157,6 +164,7 @@ impl AssetContextCaches {
         match data_type {
             AssetContextDataType::MarkPrice => {
                 self.mark_price.remove(&coin);
+                self.mark_price_published_at.remove(&coin);
             }
             AssetContextDataType::IndexPrice => {
                 self.index_price.remove(&coin);
@@ -554,6 +562,10 @@ impl FeedHandler {
                             } else {
                                 self.depth_subs.remove(&coin);
                             }
+                        }
+                        HandlerCommand::SetMarkPriceHeartbeat(interval) => {
+                            self.asset_context_caches.mark_price_heartbeat_ns = interval
+                                .map(|i| u64::try_from(i.as_nanos()).unwrap_or(u64::MAX));
                         }
                     }
                 }
@@ -1438,7 +1450,14 @@ impl FeedHandler {
                 WsActiveAssetCtxData::Spot { ctx, .. } => (&ctx.shared.mark_px, None, None, None),
             };
 
-            let mark_changed = asset_context_caches.mark_price.get(coin) != Some(mark_px);
+            let mark_heartbeat_due = asset_context_caches
+                .mark_price_heartbeat_ns
+                .zip(asset_context_caches.mark_price_published_at.get(coin))
+                .is_some_and(|(interval, published_at)| {
+                    ts_init.as_u64().saturating_sub(published_at.as_u64()) >= interval
+                });
+            let mark_changed =
+                mark_heartbeat_due || asset_context_caches.mark_price.get(coin) != Some(mark_px);
             let index_changed =
                 oracle_px.is_some_and(|px| asset_context_caches.index_price.get(coin) != Some(px));
             let funding_changed = funding
@@ -1456,6 +1475,9 @@ impl FeedHandler {
                                 .is_some_and(|s| s.contains(&AssetContextDataType::MarkPrice))
                         {
                             asset_context_caches.mark_price.insert(*coin, *mark_px);
+                            asset_context_caches
+                                .mark_price_published_at
+                                .insert(*coin, ts_init);
                             result.push(NautilusWsMessage::MarkPrice(mark_price));
                         }
 
@@ -3974,6 +3996,84 @@ pub(super) mod tests {
 
         assert_eq!(first.len(), 1);
         assert!(second.is_empty());
+    }
+
+    #[rstest]
+    fn handle_asset_context_republishes_unchanged_mark_price_after_heartbeat() {
+        let instrument = btc_perp();
+        let mut instruments = AHashMap::new();
+        instruments.insert(Ustr::from("BTC"), instrument);
+
+        let mut asset_context_subs = AHashMap::new();
+        asset_context_subs.insert(
+            Ustr::from("BTC"),
+            AHashSet::from_iter([AssetContextDataType::MarkPrice]),
+        );
+
+        let mut asset_context_caches = AssetContextCaches {
+            mark_price_heartbeat_ns: Some(1_000_000_000),
+            ..Default::default()
+        };
+        let ctx = btc_active_asset_ctx(dec!(100000.0));
+        let mut handle = |ts_ns: u64| {
+            FeedHandler::handle_asset_context(
+                &ctx,
+                &instruments,
+                &asset_context_subs,
+                &mut asset_context_caches,
+                UnixNanos::from(ts_ns),
+            )
+        };
+
+        let first = handle(0);
+        let within_interval = handle(999_999_999);
+        let heartbeat = handle(1_000_000_000);
+        let after_heartbeat = handle(1_500_000_000);
+
+        assert_eq!(first.len(), 1);
+        assert!(within_interval.is_empty());
+        assert_eq!(heartbeat.len(), 1);
+        match &heartbeat[0] {
+            NautilusWsMessage::MarkPrice(mark) => {
+                assert_eq!(mark.ts_init, UnixNanos::from(1_000_000_000));
+            }
+            other => panic!("expected mark price, was {other:?}"),
+        }
+        assert!(after_heartbeat.is_empty());
+    }
+
+    #[rstest]
+    fn handle_asset_context_suppresses_unchanged_mark_price_without_heartbeat() {
+        let instrument = btc_perp();
+        let mut instruments = AHashMap::new();
+        instruments.insert(Ustr::from("BTC"), instrument);
+
+        let mut asset_context_subs = AHashMap::new();
+        asset_context_subs.insert(
+            Ustr::from("BTC"),
+            AHashSet::from_iter([AssetContextDataType::MarkPrice]),
+        );
+
+        let mut asset_context_caches = AssetContextCaches::default();
+        let ctx = btc_active_asset_ctx(dec!(100000.0));
+
+        let first = FeedHandler::handle_asset_context(
+            &ctx,
+            &instruments,
+            &asset_context_subs,
+            &mut asset_context_caches,
+            UnixNanos::from(0),
+        );
+        let later = FeedHandler::handle_asset_context(
+            &ctx,
+            &instruments,
+            &asset_context_subs,
+            &mut asset_context_caches,
+            UnixNanos::from(60_000_000_000),
+        );
+
+        assert_eq!(first.len(), 1);
+        assert!(later.is_empty());
     }
 
     #[rstest]
