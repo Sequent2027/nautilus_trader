@@ -540,6 +540,25 @@ pub struct HyperliquidFundingHistoryEntry {
     pub time: u64,
 }
 
+/// Represents the address-based request limit from the `userRateLimit` info endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HyperliquidUserRateLimit {
+    /// Cumulative traded volume in USDC.
+    #[serde(
+        serialize_with = "serialize_decimal_as_str",
+        deserialize_with = "deserialize_decimal_from_str"
+    )]
+    pub cum_vlm: Decimal,
+    /// Number of requests used against the address limit.
+    pub n_requests_used: u64,
+    /// Current address request cap, including reserved weight.
+    pub n_requests_cap: u64,
+    /// Request surplus available beyond the cap, when reported.
+    #[serde(default)]
+    pub n_requests_surplus: u64,
+}
+
 /// Represents a single trade from the `recentTrades` info endpoint.
 ///
 /// The endpoint returns a recent snapshot of public trades (newest first) and
@@ -1255,6 +1274,13 @@ pub enum HyperliquidExchangeAction {
         /// If None, clears the existing schedule.
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<u64>,
+    },
+
+    /// Reserve additional address-based request weight for a USDC fee.
+    #[serde(rename = "reserveRequestWeight")]
+    ReserveRequestWeight {
+        /// Number of request weight units to reserve.
+        weight: u64,
     },
 
     /// Update leverage for a position.
@@ -2198,6 +2224,54 @@ mod tests {
 
         assert_eq!(json, expected["json"]);
         assert_eq!(hex::encode(msgpack), expected["msgpack"].as_str().unwrap());
+    }
+
+    #[rstest]
+    fn test_reserve_request_weight_serialization() {
+        let action = HyperliquidExchangeAction::ReserveRequestWeight { weight: 1000 };
+
+        let json = serde_json::to_value(&action).unwrap();
+        let msgpack = rmp_serde::to_vec_named(&action).unwrap();
+
+        assert_eq!(
+            json,
+            json!({"type": "reserveRequestWeight", "weight": 1000})
+        );
+        assert_eq!(
+            hex::encode(msgpack),
+            "82a474797065b47265736572766552657175657374576569676874a6776569676874cd03e8"
+        );
+        assert_eq!(
+            serde_json::from_value::<HyperliquidExchangeAction>(json).unwrap(),
+            action
+        );
+    }
+
+    #[rstest]
+    fn test_user_rate_limit_deserialization() {
+        let json = json!({
+            "cumVlm": "2854574.593578",
+            "nRequestsUsed": 2890,
+            "nRequestsCap": 2_864_574,
+            "nRequestsSurplus": 0
+        });
+
+        let limit: HyperliquidUserRateLimit = serde_json::from_value(json).unwrap();
+
+        assert_eq!(limit.cum_vlm, dec!(2854574.593578));
+        assert_eq!(limit.n_requests_used, 2890);
+        assert_eq!(limit.n_requests_cap, 2_864_574);
+        assert_eq!(limit.n_requests_surplus, 0);
+    }
+
+    #[rstest]
+    fn test_user_rate_limit_deserialization_without_surplus() {
+        let json = json!({"cumVlm": "0.0", "nRequestsUsed": 10, "nRequestsCap": 10000});
+
+        let limit: HyperliquidUserRateLimit = serde_json::from_value(json).unwrap();
+
+        assert_eq!(limit.n_requests_cap, 10_000);
+        assert_eq!(limit.n_requests_surplus, 0);
     }
 
     #[rstest]

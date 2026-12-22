@@ -411,6 +411,16 @@ impl InfoRequest {
         }
     }
 
+    /// Creates a request to get the address-based request limit for a user.
+    pub fn user_rate_limit(user: &str) -> Self {
+        Self {
+            request_type: HyperliquidInfoRequestType::UserRateLimit,
+            params: InfoRequestParams::SpotClearinghouseState(SpotClearinghouseStateParams {
+                user: user.to_string(),
+            }),
+        }
+    }
+
     /// Creates a request to get user fee schedule and effective rates.
     pub fn user_fees(user: &str) -> Self {
         Self {
@@ -742,6 +752,16 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&req).unwrap(),
             serde_json::json!({"type": "userAbstraction", "user": "0xabc"})
+        );
+    }
+
+    #[rstest]
+    fn test_info_request_user_rate_limit() {
+        let req = InfoRequest::user_rate_limit("0xabc");
+
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"type": "userRateLimit", "user": "0xabc"})
         );
     }
 

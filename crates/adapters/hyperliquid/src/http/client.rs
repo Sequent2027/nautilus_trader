@@ -108,8 +108,8 @@ use crate::{
             HyperliquidExchangeUserOutcomeOp, HyperliquidFill, HyperliquidFills,
             HyperliquidFundingHistoryEntry, HyperliquidL2Book, HyperliquidMeta,
             HyperliquidOrderStatus, HyperliquidOrderStatusEntry, HyperliquidRecentTrade,
-            OutcomeMeta, PerpDex, PerpMeta, PerpMetaAndCtxs, RESPONSE_STATUS_OK,
-            SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
+            HyperliquidUserRateLimit, OutcomeMeta, PerpDex, PerpMeta, PerpMetaAndCtxs,
+            RESPONSE_STATUS_OK, SpotClearinghouseState, SpotMeta, SpotMetaAndCtxs,
         },
         parse::{
             DEFAULT_OUTCOME_QUOTE_CURRENCY, FillCommissionError, HyperliquidInstrumentDef,
@@ -640,6 +640,13 @@ impl HyperliquidRawHttpClient {
     pub async fn info_user_fees(&self, user: &str) -> Result<Value> {
         let request = InfoRequest::user_fees(user);
         self.send_info_request(&request).await
+    }
+
+    /// Get the address-based request limit for a user.
+    pub async fn info_user_rate_limit(&self, user: &str) -> Result<HyperliquidUserRateLimit> {
+        let request = InfoRequest::user_rate_limit(user);
+        let response = self.send_info_request(&request).await?;
+        serde_json::from_value(response).map_err(Error::Serde)
     }
 
     /// Get candle/bar data for a coin.
@@ -2294,6 +2301,11 @@ impl HyperliquidHttpClient {
         self.inner.info_user_fees(user).await
     }
 
+    /// Get the address-based request limit for a user.
+    pub async fn info_user_rate_limit(&self, user: &str) -> Result<HyperliquidUserRateLimit> {
+        self.inner.info_user_rate_limit(user).await
+    }
+
     /// Get candle/bar data for a coin.
     pub async fn info_candle_snapshot(
         &self,
@@ -2640,6 +2652,48 @@ impl HyperliquidHttpClient {
             }
             response => Err(Error::bad_request(format!(
                 "Schedule cancel failed: {response:?}"
+            ))),
+        }
+    }
+
+    /// Reserves additional address-based request weight.
+    ///
+    /// The venue charges a USDC fee per reserved request weight unit from the account's
+    /// perp balance. Reserved weight raises the address request cap reported by
+    /// [`Self::info_user_rate_limit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - `weight` is zero.
+    /// - Credentials are missing or the request fails.
+    /// - The venue rejects the action or returns an unexpected acknowledgement.
+    pub async fn reserve_request_weight(&self, weight: u64) -> Result<()> {
+        if weight == 0 {
+            return Err(Error::bad_request(
+                "Reserve request weight must be greater than zero",
+            ));
+        }
+
+        let action = HyperliquidExchangeAction::ReserveRequestWeight { weight };
+        let response = self.inner.post_action_exec(&action).await?;
+        match response {
+            HyperliquidExchangeResponse::Status { status, response }
+                if status == RESPONSE_STATUS_OK =>
+            {
+                let data = serde_json::from_value::<HyperliquidExchangeResponseData>(response)
+                    .map_err(Error::Serde)?;
+
+                if matches!(data, HyperliquidExchangeResponseData::Default) {
+                    Ok(())
+                } else {
+                    Err(Error::bad_request(
+                        "Unexpected reserve request weight acknowledgement",
+                    ))
+                }
+            }
+            response => Err(Error::bad_request(format!(
+                "Reserve request weight failed: {response:?}"
             ))),
         }
     }

@@ -295,6 +295,13 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
             let spot = custom.unwrap_or_else(|| load_json("http_spot_clearinghouse_state.json"));
             Json(spot).into_response()
         }
+        "userRateLimit" => Json(json!({
+            "cumVlm": "1234.5",
+            "nRequestsUsed": 42,
+            "nRequestsCap": 11234,
+            "nRequestsSurplus": 0
+        }))
+        .into_response(),
         "userAbstraction" => {
             let custom = state.user_abstraction_response.lock().await.clone();
             Json(custom.unwrap_or_else(|| json!("disabled"))).into_response()
@@ -3700,6 +3707,119 @@ async fn test_schedule_cancel_clear_without_credentials_does_not_send() {
     };
 
     assert_eq!(message, "credentials required for exchange operations");
+    assert_eq!(*state.request_count.lock().await, 0);
+}
+
+#[tokio::test]
+async fn test_info_user_rate_limit() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_domain_client(&addr);
+
+    let limit = client.info_user_rate_limit("0xuser").await.unwrap();
+
+    assert_eq!(limit.cum_vlm.to_string(), "1234.5");
+    assert_eq!(limit.n_requests_used, 42);
+    assert_eq!(limit.n_requests_cap, 11_234);
+    assert_eq!(limit.n_requests_surplus, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_reserve_request_weight_signs_action(
+    #[values(HyperliquidEnvironment::Mainnet, HyperliquidEnvironment::Testnet)]
+    environment: HyperliquidEnvironment,
+) {
+    let state = TestServerState::default();
+    *state.exchange_response.lock().await =
+        Some(json!({"status": "ok", "response": {"type": "default"}}));
+    let addr = start_mock_server(state.clone()).await;
+    // Public Hardhat default account used by the signing fixtures
+    let private_key = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    let mut client =
+        HyperliquidHttpClient::from_credentials(private_key, None, environment, 60, None).unwrap();
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+
+    client.reserve_request_weight(1000).await.unwrap();
+
+    let request = state.last_request_body.lock().await.clone().unwrap();
+    let nonce = request["nonce"].as_u64().unwrap();
+    let expected_bytes =
+        hex::decode("82a474797065b47265736572766552657175657374576569676874a6776569676874cd03e8")
+            .unwrap();
+    let action = HyperliquidExchangeAction::ReserveRequestWeight { weight: 1000 };
+    assert_eq!(rmp_serde::to_vec_named(&action).unwrap(), expected_bytes);
+
+    let key = EvmPrivateKey::new(private_key).unwrap();
+    let signer = HyperliquidEip712Signer::new(&key).unwrap();
+    let signature = signer
+        .sign(&SignRequest {
+            action: None,
+            action_bytes: Some(expected_bytes),
+            time_nonce: TimeNonce::from_millis(i128::from(nonce)),
+            action_type: HyperliquidActionType::L1,
+            is_testnet: environment == HyperliquidEnvironment::Testnet,
+            vault_address: None,
+            expires_after: None,
+        })
+        .unwrap()
+        .signature;
+
+    assert_eq!(
+        request,
+        json!({
+            "action": {"type": "reserveRequestWeight", "weight": 1000},
+            "nonce": nonce,
+            "signature": signature,
+        })
+    );
+    assert_eq!(*state.request_count.lock().await, 1);
+}
+
+#[rstest]
+#[case(json!({"status": "err", "response": "Insufficient balance for reserve request weight"}), "Insufficient balance")]
+#[case(json!({"status": "ok", "response": {"type": "order", "data": {"statuses": []}}}), "Unexpected reserve request weight acknowledgement")]
+#[tokio::test]
+async fn test_reserve_request_weight_rejection(#[case] response: Value, #[case] message: &str) {
+    let state = TestServerState::default();
+    *state.exchange_response.lock().await = Some(response);
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = HyperliquidHttpClient::from_credentials(
+        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        None,
+        HyperliquidEnvironment::Mainnet,
+        60,
+        None,
+    )
+    .unwrap();
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+
+    let error = client.reserve_request_weight(1).await.unwrap_err();
+
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(*state.request_count.lock().await, 1);
+}
+
+#[tokio::test]
+async fn test_reserve_request_weight_zero_does_not_send() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = HyperliquidHttpClient::from_credentials(
+        "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        None,
+        HyperliquidEnvironment::Mainnet,
+        60,
+        None,
+    )
+    .unwrap();
+    client.set_base_exchange_url(format!("http://{addr}/exchange"));
+
+    let error = client.reserve_request_weight(0).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "bad request: Reserve request weight must be greater than zero"
+    );
     assert_eq!(*state.request_count.lock().await, 0);
 }
 

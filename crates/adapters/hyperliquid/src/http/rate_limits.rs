@@ -241,6 +241,7 @@ pub fn exec_action_weight(action: &HyperliquidExchangeAction) -> u32 {
         HyperliquidExchangeAction::UpdateLeverage { .. }
         | HyperliquidExchangeAction::UpdateIsolatedMargin { .. }
         | HyperliquidExchangeAction::ScheduleCancel { .. }
+        | HyperliquidExchangeAction::ReserveRequestWeight { .. }
         | HyperliquidExchangeAction::UsdClassTransfer { .. }
         | HyperliquidExchangeAction::UserOutcome { .. }
         | HyperliquidExchangeAction::TwapPlace { .. }
